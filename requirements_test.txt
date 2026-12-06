@@ -10,3 +10,4 @@ bluetooth-data-tools
 dbus-fast
 habluetooth
 pyserial
+serialx

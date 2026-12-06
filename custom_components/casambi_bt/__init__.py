@@ -104,6 +104,7 @@ class CasambiApi:
         self.casa = cast(Casambi, CasambiProxy(self, self._casa))
 
         self._callback_map: dict[int, list[Callable[[Unit], None]]] = {}
+        self._switch_listeners: list[Callable[[SwitchEvent, Unit | None], None]] = []
         self._cancel_bluetooth_callback: Callable[[], None] | None = None
         self._reconnect_task: asyncio.Task | None = None
 
@@ -283,6 +284,18 @@ class CasambiApi:
             c(unit)
 
     @callback
+    def register_switch_listener(
+        self, c: Callable[[SwitchEvent, Unit | None], None]
+    ) -> Callable[[], None]:
+        """Register a callback for switch events.
+
+        :param c: The callback. It gets the event and the unit, if the unit is known.
+        :return: A function that removes the callback.
+        """
+        self._switch_listeners.append(c)
+        return lambda: self._switch_listeners.remove(c)
+
+    @callback
     def _switch_event_handler(self, event: SwitchEvent) -> None:
         """Forward a switch event from the Casambi network to the HA event bus.
 
@@ -310,6 +323,9 @@ class CasambiApi:
                 "event": event.event.name.lower(),
             },
         )
+
+        for c in list(self._switch_listeners):
+            c(event, unit)
 
     @callback
     def _bluetooth_callback(

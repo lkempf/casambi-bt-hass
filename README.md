@@ -33,6 +33,7 @@ Functionality exposed to HA:
 - Lights
 - Light groups
 - Scenes
+- Switch buttons as event entities (see [Switch events](#switch-events))
 
 Supported control types:
 - Dimmer
@@ -43,13 +44,44 @@ Supported control types:
 - Vertical
 
 Not supported yet:
-- Switches as entities (button events are available, see [Switch events](#switch-events))
+- Controlling switches or overriding their actions
 - Sensors
 
 ## Switch events
 
-Button actions from Casambi switches are fired on the Home Assistant event bus as `casambi_bt_switch_event`.
-The integration only listens to these events. The switch keeps controlling the Casambi network as configured in the Casambi app.
+The integration only listens to button actions from Casambi switches.
+The switch keeps controlling the Casambi network as configured in the Casambi app.
+
+### Event entities
+
+Each switch button gets an event entity with the `button` device class, for example `event.hallway_switch_button_1`.
+The network configuration does not tell which units are switches, so the entity is created when the button sends its first event.
+Press every button once after setting up the integration.
+
+The entities use the standard Home Assistant button event types:
+
+| Casambi event | Event type |
+| --- | --- |
+| `press` | `press_start` |
+| `release` | `press_end` |
+| `hold` | `long_press_start` |
+| `release_after_hold` | `long_press_end` |
+
+Since Home Assistant 2026.12 you can use the button triggers, such as *Button pressed*, *Button held* and *Button hold ended*:
+
+```yaml
+triggers:
+  - trigger: button.pressed
+    target:
+      entity_id: event.hallway_switch_button_1
+```
+
+Casambi switches do not count presses. So the *Button pressed* trigger only supports a press count of 1.
+For a double press, use the bus event as shown below.
+
+### Bus events
+
+Every button action is also fired on the Home Assistant event bus as `casambi_bt_switch_event`.
 
 Event data:
 
