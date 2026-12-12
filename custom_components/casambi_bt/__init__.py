@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Callable, Iterable
+from datetime import datetime, timedelta
 import inspect
 import logging
 from pathlib import Path
@@ -26,6 +27,7 @@ from homeassistant.exceptions import (
     HomeAssistantError,
 )
 from homeassistant.helpers.device_registry import DeviceEntry
+from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.httpx_client import get_async_client
 
 from .const import (
@@ -46,6 +48,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = api
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    entry.async_on_unload(
+        async_track_time_interval(hass, api.check_connection, timedelta(minutes=1))
+    )
 
     return True
 
@@ -54,10 +59,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
 
-    casa_api: CasambiApi = hass.data[DOMAIN][entry.entry_id]
-    await casa_api.disconnect()
-
     if unload_ok:
+        casa_api: CasambiApi = hass.data[DOMAIN][entry.entry_id]
+        await casa_api.disconnect()
         hass.data[DOMAIN].pop(entry.entry_id)
 
     return unload_ok
@@ -103,6 +107,7 @@ class CasambiApi:
         self._callback_map: dict[int, list[Callable[[Unit], None]]] = {}
         self._cancel_bluetooth_callback: Callable[[], None] | None = None
         self._reconnect_task: asyncio.Task | None = None
+        self._reconnect_enabled = False
 
     def _register_bluetooth_callback(self) -> None:
         self._cancel_bluetooth_callback = bluetooth.async_register_callback(
@@ -144,6 +149,7 @@ class CasambiApi:
         # Otherwise we get an immediate callback and attempt two connections at once.
         if not self._cancel_bluetooth_callback:
             self._register_bluetooth_callback()
+            self._reconnect_enabled = True
 
     async def reconnect(self) -> None:
         """Start reconnection attempt to the Casmabi network."""
@@ -217,6 +223,7 @@ class CasambiApi:
 
     async def disconnect(self) -> None:
         """Disconnects from the controller and disables automatic reconnect."""
+        self._reconnect_enabled = False
         if (
             self._reconnect_task is not None
             and not self._reconnect_task.cancelled()
@@ -286,13 +293,21 @@ class CasambiApi:
         if not self._casa.connected and service_info.connectable:
             self._schedule_reconnect()
 
+    @callback
+    def check_connection(self, _now: datetime) -> None:
+        """Recover a missed disconnect even when advertisements stay unchanged."""
+        if self._casa.connected:
+            return
+        task = self._reconnect_task
+        # Respect the retry loop's backoff and terminal errors (e.g. authentication).
+        if task is not None and (
+            not task.done() or task.cancelled() or task.exception() is not None
+        ):
+            return
+        self._schedule_reconnect()
+
     def _schedule_reconnect(self) -> None:
-        # We assume that a reconnect task is only cancelled when disconnected.
-        # So never reconnect when the disconnect task has been cancelled.
-        if self._reconnect_task is not None and self._reconnect_task.cancelled():
-            _LOGGER.debug(
-                "Attempted to schedule reconnect after task was canceled. Disconnect already called?"
-            )
+        if not self._reconnect_enabled:
             return
         if self._reconnect_task is None or self._reconnect_task.done():
             self._reconnect_task = self.conf_entry.async_create_background_task(
