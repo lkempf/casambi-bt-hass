@@ -17,6 +17,7 @@ from bleak.exc import BleakError
 from CasambiBt import Casambi
 from CasambiBt._client import CasambiClientEvolution
 from CasambiBt._constants import ConnectionState
+from CasambiBt.errors import ProtocolError
 import httpx
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
@@ -30,6 +31,7 @@ from homeassistant.config_entries import SOURCE_USER, ConfigEntryState
 from homeassistant.const import CONF_ADDRESS, CONF_PASSWORD
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.exceptions import HomeAssistantError
 
 from .conftest import TEST_ADDRESS, TEST_UUID, drain
 
@@ -347,6 +349,8 @@ class FakeLink:
     def __init__(self) -> None:
         """Start without any link."""
         self.gatts: list[MagicMock] = []
+        # Key exchanges that fail with a protocol error before one succeeds.
+        self.failing_handshakes = 0
 
     def new_gatt(self) -> MagicMock:
         """Return the GATT client of a new, connected link."""
@@ -368,6 +372,9 @@ def link(cloud: FakeCloud) -> Generator[FakeLink]:
         client._connectionState = ConnectionState.CONNECTED  # noqa: SLF001
 
     async def exchange_key(client: CasambiClientEvolution, retries: int = 2) -> None:
+        if fake.failing_handshakes:
+            fake.failing_handshakes -= 1
+            raise ProtocolError("Invalid key exchange initiation.")
         client._nonce = bytes(16)  # noqa: SLF001
         client._encryptor = MagicMock()  # noqa: SLF001
         client._encryptor.encryptThenMac.return_value = b"encrypted"  # noqa: SLF001
@@ -451,3 +458,40 @@ async def test_disconnect_callback_reconnects(
     link.gatts[0].disconnect.assert_awaited()
     assert len(link.gatts) == 2
     assert api.available
+
+
+async def test_failed_library_reconnect_is_recovered(
+    hass: HomeAssistant, link: FakeLink, entry: MockConfigEntry
+) -> None:
+    """A command on a lost link whose reconnect fails doesn't leave it dead.
+
+    casambi-bt reconnects once for the command. If that fails with a
+    protocol error, it reports the connection as down without a disconnect
+    callback. The integration must start a reconnect itself (see #190).
+    """
+    await _setup(hass, entry)
+    api = entry.runtime_data
+    for unit in api.casa.units:
+        unit._online = True  # noqa: SLF001
+        api._unit_changed_handler(unit)  # noqa: SLF001
+    await hass.async_block_till_done()
+    dead = link.gatts[0]
+    dead.is_connected = False
+    dead.write_gatt_char.side_effect = BleakError(
+        f"Casambi Network - {TEST_ADDRESS} is not connected"
+    )
+    link.failing_handshakes = 1
+
+    with pytest.raises(HomeAssistantError):
+        await hass.services.async_call(
+            "light",
+            "turn_on",
+            {"entity_id": _light_entity_id(hass, entry)},
+            blocking=True,
+        )
+    await drain(hass)
+
+    assert api.available
+    assert api.casa.connected
+    # The failed handshake and the successful reconnect after it.
+    assert len(link.gatts) == 3

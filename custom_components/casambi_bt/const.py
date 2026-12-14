@@ -22,6 +22,9 @@ RECONNECT_BACKOFF_MAX: Final = 300
 # more often than this (seconds), so a network that advertises but refuses
 # connections isn't retried in a tight loop.
 RECONNECT_WAKEUP_MIN_INTERVAL: Final = 10
+# How often to check for a connection that casambi-bt reports as lost
+# without a disconnect callback and without a running reconnect.
+DISCONNECT_CHECK_INTERVAL: Final = timedelta(minutes=1)
 
 # Maximum duration of a single connect/reconnect attempt before it is
 # aborted and retried. Generous because establishing a connection through

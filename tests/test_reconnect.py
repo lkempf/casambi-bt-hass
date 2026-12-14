@@ -1,17 +1,23 @@
 """Test the reconnect task behaviour."""
 
 import asyncio
+from datetime import timedelta
 import logging
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from CasambiBt.errors import AuthenticationError, BluetoothError, ProtocolError
 import pytest
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.common import (
+    MockConfigEntry,
+    async_fire_time_changed,
+)
 
 from custom_components.casambi_bt import CasambiApi
 from custom_components.casambi_bt.const import RECONNECT_BACKOFF_MAX
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.util import dt as dt_util
 
 from .conftest import MockCasambi, drain, real_sleep
 
@@ -428,3 +434,116 @@ async def test_advertisement_right_after_attempt_keeps_backoff(
 
     await api.disconnect()
     assert api._backoff_sleep is None  # noqa: SLF001
+
+
+@pytest.mark.usefixtures("mock_bluetooth", "enable_bluetooth")
+async def test_silently_lost_connection_is_recovered(
+    hass: HomeAssistant,
+    mock_casambi: MockCasambi,
+    config_entry: MockConfigEntry,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A connection lost without a disconnect callback is reconnected.
+
+    Regression test for the case of lkempf/casambi-bt-hass#190: nothing
+    else would start a reconnect until the entry is reloaded.
+    """
+    api = await _setup(hass, config_entry)
+    connection_updates = MagicMock()
+    api.register_connection_updates(connection_updates)
+
+    # The library drops the connection without calling back.
+    mock_casambi.connected = False
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=1, seconds=1))
+    await drain(hass)
+
+    mock_casambi.reconnect.assert_awaited_once()
+    assert api.available
+    # Unavailable and available again.
+    assert connection_updates.call_count == 2
+    assert "Lost connection to Casambi network" in caplog.text
+
+
+@pytest.mark.usefixtures("mock_bluetooth", "enable_bluetooth")
+async def test_disconnect_check_leaves_running_reconnect_alone(
+    hass: HomeAssistant,
+    mock_casambi: MockCasambi,
+    config_entry: MockConfigEntry,
+) -> None:
+    """The check never starts a second reconnect next to a running one."""
+    api = await _setup(hass, config_entry)
+    hanging = asyncio.Event()
+
+    async def _reconnect(_device, **_kwargs):
+        await hanging.wait()
+
+    mock_casambi.connected = False
+    mock_casambi.reconnect = AsyncMock(side_effect=_reconnect)
+    api.async_check_disconnected()
+    await drain(hass, rounds=5)
+    task = api._reconnect_task  # noqa: SLF001
+
+    api.async_check_disconnected()
+    await drain(hass, rounds=5)
+
+    assert api._reconnect_task is task  # noqa: SLF001
+    mock_casambi.reconnect.assert_awaited_once()
+    await api.disconnect()
+
+
+@pytest.mark.usefixtures("mock_bluetooth", "enable_bluetooth")
+async def test_disconnect_check_does_nothing_while_connected(
+    hass: HomeAssistant,
+    mock_casambi: MockCasambi,
+    config_entry: MockConfigEntry,
+) -> None:
+    """A connected network isn't touched."""
+    api = await _setup(hass, config_entry)
+
+    api.async_check_disconnected()
+    await drain(hass)
+
+    mock_casambi.reconnect.assert_not_awaited()
+    assert api.available
+
+
+@pytest.mark.usefixtures("mock_bluetooth", "enable_bluetooth")
+async def test_failed_command_reconnects_a_lost_connection(
+    hass: HomeAssistant,
+    mock_casambi: MockCasambi,
+    config_entry: MockConfigEntry,
+) -> None:
+    """A command whose reconnect failed in the library starts a reconnect."""
+    api = await _setup(hass, config_entry)
+
+    async def _command() -> None:
+        # The library's own reconnect for the command failed.
+        mock_casambi.connected = False
+        raise ProtocolError("Invalid key exchange initiation.")
+
+    with pytest.raises(HomeAssistantError):
+        await api.async_send(_command)
+    await drain(hass)
+
+    mock_casambi.reconnect.assert_awaited_once()
+    assert mock_casambi.connected
+
+
+@pytest.mark.usefixtures("mock_bluetooth", "enable_bluetooth")
+async def test_no_reconnect_after_intentional_disconnect_without_task(
+    hass: HomeAssistant,
+    mock_casambi: MockCasambi,
+    config_entry: MockConfigEntry,
+) -> None:
+    """Late checks or failures after an unload don't start a reconnect."""
+    api = await _setup(hass, config_entry)
+    assert api._reconnect_task is None  # noqa: SLF001
+
+    await api.disconnect()
+    mock_casambi.connected = False
+    api.async_check_disconnected()
+    api._schedule_reconnect()  # noqa: SLF001
+    await drain(hass)
+
+    assert api._reconnect_task is None  # noqa: SLF001
+    mock_casambi.reconnect.assert_not_awaited()

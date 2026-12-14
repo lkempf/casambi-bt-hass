@@ -52,6 +52,7 @@ from .const import (
     CONF_IMPORT_GROUPS,
     CONF_OFFLINE_MODE,
     CONNECT_TIMEOUT,
+    DISCONNECT_CHECK_INTERVAL,
     DOMAIN,
     NETWORK_REFRESH_INTERVAL,
     PLATFORMS,
@@ -147,6 +148,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: CasambiConfigEntry) -> b
             api.async_refresh_network,
             NETWORK_REFRESH_INTERVAL,
             name="casambi_bt network refresh",
+        )
+    )
+    entry.async_on_unload(
+        async_track_time_interval(
+            hass,
+            api.async_check_disconnected,
+            DISCONNECT_CHECK_INTERVAL,
+            name="casambi_bt disconnect check",
         )
     )
 
@@ -331,6 +340,9 @@ class CasambiApi:
         self._link_up = False
         self._cancel_bluetooth_callback: Callable[[], None] | None = None
         self._reconnect_task: asyncio.Task[None] | None = None
+        # Reconnects are only scheduled between a successful connect and an
+        # intentional disconnect, never after the entry was unloaded.
+        self._reconnect_enabled = False
         self._backoff_sleep: asyncio.Future[None] | None = None
         self._last_reconnect_attempt = 0.0
         # Set when the network rejected the credentials. No reconnect is
@@ -560,6 +572,7 @@ class CasambiApi:
         # Otherwise we get an immediate callback and attempt two connections at once.
         if not self._cancel_bluetooth_callback:
             self._register_bluetooth_callback()
+        self._reconnect_enabled = True
 
     async def reconnect(self) -> None:
         """Start reconnection attempt to the Casmabi network."""
@@ -696,8 +709,12 @@ class CasambiApi:
                 translation_domain=DOMAIN, translation_key="write_failed"
             ) from err
         except CasambiBtError as err:
-            # E.g. the connection is down and a reconnect is already running.
+            # E.g. the connection is down and a reconnect is already running,
+            # or the library's own reconnect for this command failed. Make
+            # sure a reconnect runs in the latter case.
             _LOGGER.debug("Write failed.", exc_info=True)
+            if not self.casa.connected:
+                self._schedule_reconnect()
             raise HomeAssistantError(
                 translation_domain=DOMAIN, translation_key="write_failed"
             ) from err
@@ -777,6 +794,7 @@ class CasambiApi:
 
     async def disconnect(self) -> None:
         """Disconnects from the controller and disables automatic reconnect."""
+        self._reconnect_enabled = False
         self._link_up = False
         if (
             self._reconnect_task is not None
@@ -810,6 +828,29 @@ class CasambiApi:
         except Exception:
             _LOGGER.exception("Error during disconnect.")
         self.casa.unregisterUnitChangedHandler(self._unit_changed_handler)
+
+    @callback
+    def async_check_disconnected(self, _now: datetime | None = None) -> None:
+        """Recover a lost connection that nothing reconnects.
+
+        casambi-bt can drop a connection without running the disconnect
+        callback, e.g. when its own reconnect for a command fails. Without
+        a running reconnect and without a changed advertisement nothing
+        would reconnect until the entry is reloaded. This only acts when
+        the library itself reports the connection as down.
+        Based on lkempf/casambi-bt-hass#190 by gunnartorfis.
+        """
+        if not self._reconnect_enabled or self._auth_failed or self.casa.connected:
+            return
+        task = self._reconnect_task
+        if task is not None and not task.done():
+            # A reconnect is running or waiting for its backoff.
+            return
+        if self._link_up:
+            _LOGGER.info("Lost connection to Casambi network %s", self.address)
+            self._link_up = False
+            self._notify_connection_state()
+        self._schedule_reconnect()
 
     @callback
     def _casa_disconnect(self) -> None:
@@ -905,11 +946,9 @@ class CasambiApi:
     def _schedule_reconnect(self) -> None:
         if self._auth_failed:
             return
-        # We assume that a reconnect task is only cancelled when disconnected.
-        # So never reconnect when the disconnect task has been cancelled.
-        if self._reconnect_task is not None and self._reconnect_task.cancelled():
+        if not self._reconnect_enabled:
             _LOGGER.debug(
-                "Attempted to schedule reconnect after task was canceled. Disconnect already called?"
+                "Not scheduling a reconnect: not connected yet or disconnected on purpose."
             )
             return
         if self._reconnect_task is None or self._reconnect_task.done():
