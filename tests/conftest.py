@@ -126,6 +126,7 @@ class MockCasambi:
         # Commands of the library, all of them coroutines.
         for command in (
             "setUnitState",
+            "setControlValue",
             "setLevel",
             "setColor",
             "setColorXY",

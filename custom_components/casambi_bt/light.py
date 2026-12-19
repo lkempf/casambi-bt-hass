@@ -5,7 +5,7 @@ from copy import copy
 import logging
 from typing import Any, Final
 
-from CasambiBt import ColorSource, Group, Unit, UnitControlType, UnitState
+from CasambiBt import ColorSource, Group, Unit, UnitControl, UnitControlType, UnitState
 
 from homeassistant.components.light import (
     ATTR_BRIGHTNESS,
@@ -98,6 +98,20 @@ async def async_setup_entry(
             for u in casa_api.get_units(CASA_LIGHT_CTRL_TYPES)
             if u.deviceId not in known_units
         ]
+
+        # Units dimmed only through slider controls get one light per slider
+        # channel, e.g. the Entity Elettronica EN1812 DALI gateway (8 channels).
+        for unit in casa_api.get_units([UnitControlType.SLIDER]):
+            if unit.deviceId in known_units or is_light_unit(unit):
+                continue
+            sliders = sorted(
+                (c for c in unit.unitType.controls if c.type == UnitControlType.SLIDER),
+                key=lambda c: c.offset,
+            )
+            light_entities.extend(
+                CasambiSliderChannelLight(casa_api, unit, control, index, len(sliders))
+                for index, control in enumerate(sliders)
+            )
         known_units.update(u.deviceId for u in casa_api.get_units())
 
         group_entities: list[CasambiLight] = []
@@ -297,6 +311,85 @@ class CasambiLightUnit(CasambiLight, CasambiUnitEntity):
         ):
             # No level known: restore the last level like a plain turn on.
             await self._api.async_send(self._api.casa.turnOn, unit)
+
+
+class CasambiSliderChannelLight(CasambiLight, CasambiUnitEntity):
+    """One slider channel of a slider-only unit, exposed as a dimmable light.
+
+    The channel level is read from the unit's raw state and written with
+    ``setControlValue`` so the other channels of the unit keep their values.
+    """
+
+    def __init__(
+        self,
+        api: CasambiApi,
+        unit: Unit,
+        control: UnitControl,
+        index: int,
+        channel_count: int,
+    ) -> None:
+        """Initialize a light for one slider channel of a unit."""
+        self._control = control
+        self._last_on_value = 255
+        self._attr_supported_color_modes = {ColorMode.BRIGHTNESS}
+        self._attr_color_mode = ColorMode.BRIGHTNESS
+
+        # A single-channel unit is named after the unit itself.
+        if channel_count == 1:
+            desc = TypedEntityDescription(
+                key=f"{unit.uuid}-slider{index}", name=None, entity_type="light"
+            )
+        else:
+            desc = TypedEntityDescription(
+                key=f"{unit.uuid}-slider{index}",
+                translation_key="channel",
+                translation_placeholders={"channel": str(index)},
+                entity_type="light" if index == 0 else f"light_ch{index}",
+            )
+
+        self._obj: Unit
+        super().__init__(api, desc, unit)
+
+    @property
+    def _scale(self) -> int:
+        return max(0, UnitState.SLIDER_RESOLUTION - self._control.length)
+
+    def _value(self) -> int | None:
+        unit = self._obj
+        if unit.state is None or unit.state.raw_state is None:
+            return None
+        raw = unit.state.raw_state
+        bits = int.from_bytes(raw, byteorder="little") >> self._control.offset
+        return (bits & ((1 << self._control.length) - 1)) << self._scale
+
+    @property
+    def is_on(self) -> bool:
+        """Return True if this channel is above 0."""
+        return self._obj.is_on and bool(self._value())
+
+    @property
+    def brightness(self) -> int | None:
+        """Return the channel level as brightness."""
+        value = self._value()
+        if value:
+            self._last_on_value = value
+        return value
+
+    async def _set_value(self, value: int) -> None:
+        raw_value = max(0, min(255, value)) >> self._scale
+        await self._api.async_send(
+            self._api.casa.setControlValue, self._obj, self._control, raw_value
+        )
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        """Turn on the channel, restoring its last level unless one is given."""
+        await self._set_value(
+            max(1, int(kwargs.get(ATTR_BRIGHTNESS, self._last_on_value)))
+        )
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        """Turn off the channel."""
+        await self._set_value(0)
 
 
 class CasambiLightGroup(CasambiLight, CasambiNetworkGroup):

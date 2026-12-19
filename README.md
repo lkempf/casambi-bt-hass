@@ -46,6 +46,7 @@ The password can be changed with *Reconfigure* on the integration page. If the n
 
 Functionality exposed to HA:
 - Lights (one device per unit)
+- Units that are dimmed only through slider channels (e.g. DALI gateways like the EN1812) as one light per channel
 - Light groups
 - Scenes
 - Vertical (up/down light distribution) of units and groups as number entities
