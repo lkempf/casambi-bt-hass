@@ -78,6 +78,34 @@ def _network(revision: int, units: int) -> dict[str, Any]:
     }
 
 
+# A unit dimmed only through slider channels, e.g. a DALI gateway.
+SLIDER_FIXTURE = {
+    "id": 34960,
+    "model": "EN1812",
+    "vendor": "Entity Elettronica",
+    "mode": "Channels",
+    "stateLength": 2,
+    "controls": [
+        {"type": "slider", "offset": 0, "length": 8, "default": 0, "readonly": False},
+        {"type": "slider", "offset": 8, "length": 8, "default": 0, "readonly": False},
+    ],
+}
+
+
+def _with_slider_unit(network: dict[str, Any]) -> dict[str, Any]:
+    network["network"]["units"].append(
+        {
+            "type": 34960,
+            "deviceID": 9,
+            "uuid": "gateway",
+            "address": "a",
+            "name": "Gateway",
+            "firmware": 1,
+        }
+    )
+    return network
+
+
 class FakeCloud:
     """The Casambi cloud as far as casambi-bt uses it."""
 
@@ -119,6 +147,8 @@ class FakeCloud:
             return httpx.Response(200, json=self.network)
         if path == "/fixture/42":
             return httpx.Response(200, json=FIXTURE)
+        if path == "/fixture/34960":
+            return httpx.Response(200, json=SLIDER_FIXTURE)
         return httpx.Response(404)
 
 
@@ -451,3 +481,63 @@ async def test_disconnect_callback_reconnects(
     link.gatts[0].disconnect.assert_awaited()
     assert len(link.gatts) == 2
     assert api.available
+
+
+async def test_slider_channels_survive_an_offline_backup(
+    hass: HomeAssistant, cloud: FakeCloud, entry: MockConfigEntry
+) -> None:
+    """Slider-only units keep their channel lights after a backup restore.
+
+    The channels come from the unit type, so the backup of the real library
+    must keep the slider controls and their offsets.
+    """
+    from homeassistant.helpers import entity_registry as er  # noqa: PLC0415
+
+    def channel_lights(config_entry: MockConfigEntry) -> list[str]:
+        return sorted(
+            e.unique_id.removeprefix(f"{NETWORK_ID}-unit-")
+            for e in er.async_entries_for_config_entry(
+                er.async_get(hass), config_entry.entry_id
+            )
+            if e.domain == "light" and "gateway" in e.unique_id
+        )
+
+    cloud.network = _with_slider_unit(_network(revision=1, units=1))
+    await _setup(hass, entry)
+    assert channel_lights(entry) == ["gateway-light", "gateway-light_ch1"]
+
+    backup = await hass.services.async_call(
+        DOMAIN,
+        "export_offline_backup",
+        {"config_entry_id": entry.entry_id},
+        blocking=True,
+        return_response=True,
+    )
+    await hass.config_entries.async_remove(entry.entry_id)
+    await drain(hass)
+    cloud.offline = True
+    cloud.requests.clear()
+
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_USER}
+    )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"next_step_id": "backup"}
+    )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {"backup": json.dumps(backup), CONF_IMPORT_GROUPS: True},
+    )
+    await drain(hass)
+
+    restored = result["result"]
+    assert restored.state is ConfigEntryState.LOADED
+    assert channel_lights(restored) == ["gateway-light", "gateway-light_ch1"]
+    assert cloud.requests == []
+
+    # Restarting in offline mode keeps them as well.
+    await hass.config_entries.async_reload(restored.entry_id)
+    await drain(hass)
+    assert restored.state is ConfigEntryState.LOADED
+    assert channel_lights(restored) == ["gateway-light", "gateway-light_ch1"]
+    assert cloud.requests == []
